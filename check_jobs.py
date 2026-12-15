@@ -22,6 +22,32 @@ ROOT = Path(__file__).parent
 CONFIG = json.loads((ROOT / "config.json").read_text())
 STATE_FILE = ROOT / "seen_jobs.json"
 PAGE_SIZE = 20
+RETRY_DELAYS = [15, 45, 90]  # seconds; Retry-After from the server wins if given
+
+
+class WorkdayUnavailable(Exception):
+    """Workday kept rate-limiting or erroring; try again on the next run."""
+
+
+def post_json(req):
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            # Only rate limits and server errors are worth retrying.
+            if e.code != 429 and e.code < 500:
+                raise
+            err = f"HTTP {e.code}"
+            retry_after = e.headers.get("Retry-After", "")
+            delay = int(retry_after) if retry_after.isdigit() else None
+        except (urllib.error.URLError, TimeoutError) as e:
+            err, delay = str(e), None
+        if attempt == len(RETRY_DELAYS):
+            raise WorkdayUnavailable(err)
+        delay = min(delay or RETRY_DELAYS[attempt], 120)
+        print(f"Workday request failed ({err}), retrying in {delay}s...")
+        time.sleep(delay)
 
 
 def fetch_jobs():
@@ -42,16 +68,9 @@ def fetch_jobs():
                 "User-Agent": "Mozilla/5.0 (job-notifier)",
             },
         )
-        data = None
-        for attempt in range(3):
-            try:
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    data = json.load(r)
-                break
-            except urllib.error.URLError:
-                if attempt == 2:
-                    raise
-                time.sleep(10 * (attempt + 1))
+        if offset:
+            time.sleep(2)  # be gentle between pages
+        data = post_json(req)
         postings = data.get("jobPostings", [])
         for p in postings:
             path = p.get("externalPath", "")
@@ -105,7 +124,12 @@ def main():
     first_run = not STATE_FILE.exists()
     state = {} if first_run else json.loads(STATE_FILE.read_text())
     now = time.time()
-    jobs = fetch_jobs()
+    try:
+        jobs = fetch_jobs()
+    except WorkdayUnavailable as e:
+        # Transient: leave state untouched and let the next scheduled run retry.
+        print(f"::warning::Workday unavailable ({e}); skipping this run.")
+        return
     print(f"Fetched {len(jobs)} jobs.")
 
     for job_id, job in jobs.items():
